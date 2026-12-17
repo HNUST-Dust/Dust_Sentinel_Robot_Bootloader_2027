@@ -1,0 +1,7 @@
+# Bootloader topic 模块
+
+config DUST_TPC_BOOT_STATE
+    bool "Bootloader persistent state types"
+    default n
+    help
+      Persistent state definitions shared between Bootloader and APP.

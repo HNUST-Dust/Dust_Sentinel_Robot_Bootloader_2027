@@ -1,0 +1,3 @@
+name: bootloader_topic
+build:
+  kconfig: Kconfig

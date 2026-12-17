@@ -1,0 +1,30 @@
+# Bootloader 业务门禁 Kconfig
+
+config PRJ_MAIN
+    bool "Bootloader project"
+    default n
+
+if PRJ_MAIN
+
+config USE_CMD_SHELL
+    bool "Shell debug console (thread + var/log)"
+    default y
+    select DUST_CMD_SHELL_LOG
+    select DUST_CMD_SHELL_VAR
+    help
+      Shell debug console for Bootloader logs and debug commands.
+
+config TRD_BOOT
+    bool "Bootloader EtherCAT & Flash service thread"
+    default y
+    select DUST_ECAT_HAL_HPM
+    select DUST_COM_ETHERCAT
+    select DUST_DEV_ECAT_PHY_RTL8201F
+    select DUST_ECAT_SII_FLASH_READONLY
+    select DUST_TPC_BOOT_STATE
+    help
+      Enable Bootloader state machine, EtherCAT firmware reception, verification, and APP jump.
+
+endif # PRJ_MAIN
+
+source "Kconfig.zephyr"
