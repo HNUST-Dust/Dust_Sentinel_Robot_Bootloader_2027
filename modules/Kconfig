@@ -1,0 +1,15 @@
+# Bootloader 用户层 modules 门禁
+
+config DUST_MOD_BOOT_FLASH
+    bool "Bootloader Flash & Persistent State Manager"
+    default n
+    select CRC
+    select DUST_TPC_BOOT_STATE
+    help
+      Manage Ping-Pong state partitions, RX staging slot, and APP slot flashing/verification.
+
+config DUST_MOD_BOOT_JUMP
+    bool "Bootloader RISC-V APP Jump"
+    default n
+    help
+      Clean up interrupts/caches and jump to APP slot entry address.

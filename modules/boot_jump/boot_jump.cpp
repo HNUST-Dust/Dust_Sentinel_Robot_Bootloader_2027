@@ -1,0 +1,80 @@
+/**
+ * @file boot_jump.cpp
+ * @author qingyu
+ * @brief RISC-V 关中断清缓存后跳转到正常区 APP（可选启动硬件看门狗）
+ * @version 0.2
+ * @date 2026-12-18
+ *
+ * @copyright Copyright (c) 2026
+ */
+
+#include "boot_jump.hpp"
+
+#include <zephyr/arch/riscv/csr.h>
+#include <zephyr/kernel.h>
+
+extern "C" {
+
+#include "hpm_clock_drv.h"
+#include "hpm_ewdg_drv.h"
+
+}
+
+namespace boot::jump {
+
+namespace {
+
+/**
+ * @brief 启动 HPM EWDG0 硬件看门狗用于试运行兜底（超时触发系统复位）
+ * @param timeout_ms 超时时间 ms
+ */
+void StartTrialWatchdog(uint32_t timeout_ms)
+{
+    clock_add_to_group(clock_watchdog0, 0);
+
+    ewdg_config_t cfg {};
+    ewdg_get_default_config(HPM_EWDG0, &cfg);
+
+    cfg.cnt_src_freq                        = clock_get_frequency(clock_watchdog0);
+    cfg.ctrl_config.use_lowlevel_timeout    = false;
+    cfg.ctrl_config.timeout_reset_us        = timeout_ms * 1000U;
+    cfg.int_rst_config.enable_timeout_reset = true;
+    cfg.enable_watchdog                     = true;
+
+    (void)ewdg_init(HPM_EWDG0, &cfg);
+}
+
+} // namespace
+
+/**
+ * @brief 关中断、可选启动试运行看门狗、清理 RISC-V 中断与缓存后跳转至正常区
+ * @param entry_addr       APP 入口地址
+ * @param enable_trial_wdt 是否在跳转前开启硬件看门狗
+ * @param wdt_timeout_ms   看门狗超时 ms
+ */
+[[noreturn]] void JumpToApp(uint32_t entry_addr, bool enable_trial_wdt, uint32_t wdt_timeout_ms)
+{
+    (void)irq_lock();
+
+    if (enable_trial_wdt) {
+        StartTrialWatchdog(wdt_timeout_ms);
+    }
+
+    // 屏蔽并清除待处理中断，确保进入 APP 前与启动状态一致
+    csr_write(mie, 0);
+    csr_write(mip, 0);
+    csr_write(mstatus, 0);
+
+    // 刷新数据写穿与指令缓存（刚擦写完 Flash 时必需）
+    __asm__ volatile("fence" ::: "memory");
+    __asm__ volatile("fence.i" ::: "memory");
+
+    using EntryFn = void (*)(void);
+    const auto entry = reinterpret_cast<EntryFn>(static_cast<uintptr_t>(entry_addr));
+    entry();
+
+    while (true) {
+    }
+}
+
+} // namespace boot::jump

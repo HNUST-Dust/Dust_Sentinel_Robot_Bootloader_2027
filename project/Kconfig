@@ -22,6 +22,8 @@ config TRD_BOOT
     select DUST_DEV_ECAT_PHY_RTL8201F
     select DUST_ECAT_SII_FLASH_READONLY
     select DUST_TPC_BOOT_STATE
+    select DUST_MOD_BOOT_FLASH
+    select DUST_MOD_BOOT_JUMP
     help
       Enable Bootloader state machine, EtherCAT firmware reception, verification, and APP jump.
 
