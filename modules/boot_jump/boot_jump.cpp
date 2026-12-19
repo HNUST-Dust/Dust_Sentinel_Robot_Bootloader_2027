@@ -39,6 +39,7 @@ void StartTrialWatchdog(uint32_t timeout_ms)
     ewdg_config_t cfg {};
     ewdg_get_default_config(HPM_EWDG0, &cfg);
 
+    // 必须显式指定总线时钟以匹配 clock_get_frequency(clock_watchdog0)，默认 ext_osc 为 32.768 kHz 会导致超时放大
     cfg.cnt_src_freq                        = clock_get_frequency(clock_watchdog0);
     cfg.ctrl_config.cnt_clk_sel             = ewdg_cnt_clk_src_bus_clk;
     cfg.ctrl_config.use_lowlevel_timeout    = false;
@@ -89,7 +90,7 @@ void StartTrialWatchdog(uint32_t timeout_ms)
     csr_write(mtvec, 0);
     csr_write(mstatus, 0);
 
-    // 刷新 D-Cache，确保刚写入的正常区固件与 RAM 一致
+    // 刷新 D-Cache，确保刚写入的正常区固件与 RAM 一致（保持 CPU0 在 480 MHz，避免 APP 误触发冷启动时钟预设）
     l1c_dc_flush_all();
 
     __asm__ volatile("fence" ::: "memory");
