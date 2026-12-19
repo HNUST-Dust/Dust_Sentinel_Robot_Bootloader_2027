@@ -16,7 +16,9 @@
 extern "C" {
 
 #include "hpm_clock_drv.h"
+#include "hpm_dmav2_regs.h"
 #include "hpm_ewdg_drv.h"
+#include "hpm_l1c_drv.h"
 
 }
 
@@ -56,16 +58,37 @@ void StartTrialWatchdog(uint32_t timeout_ms)
 {
     (void)irq_lock();
 
+    // 停掉 UART0 中断与 HDMA，防止跳转后 DMA 继续往旧 RAM 地址写数据或遗留 ABORT/TC 中断标志
+    HPM_UART0->IER        = 0U;
+    HPM_HDMA->CHABORT     = 0xFFFFFFFFU;
+    for (uint32_t i = 0; i < 32U; ++i) {
+        HPM_HDMA->CHCTRL[i].CTRL = 0U;
+    }
+    HPM_HDMA->DMACTRL     = DMAV2_DMACTRL_RESET_MASK;
+    HPM_HDMA->INTHALFSTS  = 0xFFFFFFFFU;
+    HPM_HDMA->INTTCSTS    = 0xFFFFFFFFU;
+    HPM_HDMA->INTABORTSTS = 0xFFFFFFFFU;
+    HPM_HDMA->INTERRSTS   = 0xFFFFFFFFU;
+
     if (enable_trial_wdt) {
         StartTrialWatchdog(wdt_timeout_ms);
     }
 
+    // 清除 Bootloader 线程栈保护的 PMP 规则，避免 APP 写 RAM/切换中断栈时触发访问异常
+    csr_write(pmpcfg0, 0);
+    csr_write(pmpcfg1, 0);
+    csr_write(pmpcfg2, 0);
+    csr_write(pmpcfg3, 0);
+
     // 屏蔽并清除待处理中断，确保进入 APP 前与启动状态一致
     csr_write(mie, 0);
     csr_write(mip, 0);
+    csr_write(mtvec, 0);
     csr_write(mstatus, 0);
 
-    // 刷新数据写穿与指令缓存（刚擦写完 Flash 时必需）
+    // 刷新 D-Cache，确保刚写入的正常区固件与 RAM 一致
+    l1c_dc_flush_all();
+
     __asm__ volatile("fence" ::: "memory");
     __asm__ volatile("fence.i" ::: "memory");
 

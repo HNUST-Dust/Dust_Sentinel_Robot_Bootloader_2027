@@ -9,6 +9,8 @@
  */
 
 #include <cstring>
+#include <zephyr/devicetree.h>
+#include <zephyr/drivers/gpio.h>
 #include <zephyr/kernel.h>
 
 #include "Init_entry.hpp"
@@ -276,9 +278,7 @@ static void HandleJumpApp()
         record_.app_valid == 0U ||
         !flash_mgr_.IsAppSlotNotEmpty()) {
         last_error_ = BootError::NoValidApp;
-        DUST_LOG_WRN("boot: jump denied (state=%u app_valid=%u)",
-                     static_cast<unsigned>(record_.state),
-                     static_cast<unsigned>(record_.app_valid));
+        DUST_LOG_WRN("boot: jump denied (state=%u app_valid=%u)", static_cast<unsigned>(record_.state), static_cast<unsigned>(record_.app_valid));
         return;
     }
 
@@ -378,6 +378,14 @@ static TaskResult Task(void* context)
     if (jump_pending_) {
         k_timer_stop(&tick_timer_);
         k_msleep(20);
+
+        // 复位 PHY 强制断开以太网链路，让上位机立即检测到断线并在 APP 启动后重新枚举
+        static const struct gpio_dt_spec phy_rst = GPIO_DT_SPEC_GET(DT_ALIAS(ethercat0), phy_reset_gpios);
+        if (gpio_is_ready_dt(&phy_rst)) {
+            (void)gpio_pin_configure_dt(&phy_rst, GPIO_OUTPUT_ACTIVE);
+        }
+        k_msleep(5);
+
         ::boot::jump::JumpToApp(flash_mgr_.AppEntryAddress(), jump_with_wdt_, kTrialWatchdogMs);
     }
 
