@@ -19,6 +19,7 @@ extern "C" {
 #include "hpm_dmav2_regs.h"
 #include "hpm_ewdg_drv.h"
 #include "hpm_l1c_drv.h"
+#include "hpm_ppor_drv.h"
 
 }
 
@@ -33,11 +34,13 @@ namespace {
 void StartTrialWatchdog(uint32_t timeout_ms)
 {
     clock_add_to_group(clock_watchdog0, 0);
+    ppor_reset_mask_set_source_enable(HPM_PPOR, ppor_reset_wdog0);
 
     ewdg_config_t cfg {};
     ewdg_get_default_config(HPM_EWDG0, &cfg);
 
     cfg.cnt_src_freq                        = clock_get_frequency(clock_watchdog0);
+    cfg.ctrl_config.cnt_clk_sel             = ewdg_cnt_clk_src_bus_clk;
     cfg.ctrl_config.use_lowlevel_timeout    = false;
     cfg.ctrl_config.timeout_reset_us        = timeout_ms * 1000U;
     cfg.int_rst_config.enable_timeout_reset = true;
