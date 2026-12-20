@@ -299,10 +299,17 @@ static void HandleJumpApp()
     }
 
     if (record_.app_size > 0U && !flash_mgr_.VerifyApp(record_.app_size, record_.app_crc32)) {
-        last_error_       = BootError::CrcMismatch;
-        record_.app_valid = 0;
-        DUST_LOG_ERR("boot: app crc check failed, jump denied");
-        return;
+        if (record_.state == BootState::Trial) 
+		{
+            last_error_       = BootError::CrcMismatch;
+            record_.app_valid = 0;
+            DUST_LOG_ERR("boot: trial app crc check failed, jump denied");
+            return;
+        }
+        DUST_LOG_WRN("boot: app crc mismatch (manual flash?), clearing stale crc metadata");
+        record_.app_size  = 0;
+        record_.app_crc32 = 0;
+        (void)state_store_.Save(record_);
     }
 
     jump_with_wdt_ = (record_.state == BootState::Trial);
