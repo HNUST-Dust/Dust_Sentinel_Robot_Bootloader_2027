@@ -9,6 +9,7 @@
  */
 
 #include "boot_flash.hpp"
+#include "log.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -302,6 +303,11 @@ bool FlashManager::VerifyAreaCrc(uint8_t area_id, uint32_t size, uint32_t expect
     }
 
     flash_area_close(fa);
+    if (crc != expected_crc32) {
+        DUST_LOG_ERR("boot: verify area=%u size=0x%x actual_crc=0x%08x expected=0x%08x",
+                     static_cast<unsigned>(area_id), static_cast<unsigned>(size),
+                     static_cast<unsigned>(crc), static_cast<unsigned>(expected_crc32));
+    }
     return crc == expected_crc32;
 }
 
@@ -330,22 +336,43 @@ bool FlashManager::CopyBlock(uint8_t dst_id, uint32_t dst_off, uint8_t src_id, u
     const struct flash_area* dst_fa = nullptr;
 
     if (flash_area_open(src_id, &src_fa) != 0) {
+        DUST_LOG_ERR("boot: CopyBlock open src=%u failed", static_cast<unsigned>(src_id));
         return false;
     }
     if (flash_area_open(dst_id, &dst_fa) != 0) {
+        DUST_LOG_ERR("boot: CopyBlock open dst=%u failed", static_cast<unsigned>(dst_id));
         flash_area_close(src_fa);
         return false;
     }
 
     const uint32_t erase_len = AlignUpSector(len);
-    bool ok = (flash_area_erase(dst_fa, dst_off, erase_len) == 0);
+    int rc = flash_area_erase(dst_fa, dst_off, erase_len);
+    if (rc != 0) {
+        DUST_LOG_ERR("boot: CopyBlock erase dst=%u off=0x%x len=0x%x rc=%d",
+                     static_cast<unsigned>(dst_id), static_cast<unsigned>(dst_off),
+                     static_cast<unsigned>(erase_len), rc);
+        flash_area_close(dst_fa);
+        flash_area_close(src_fa);
+        return false;
+    }
+
+    bool ok = true;
     uint8_t buf[256] {};
 
     for (uint32_t pos = 0; pos < len && ok; pos += sizeof(buf)) 
 	{
         const uint32_t chunk = std::min<uint32_t>(sizeof(buf), len - pos);
-        if (flash_area_read(src_fa, src_off + pos, buf, chunk) != 0 ||
-            flash_area_write(dst_fa, dst_off + pos, buf, chunk) != 0) {
+        rc = flash_area_read(src_fa, src_off + pos, buf, chunk);
+        if (rc != 0) {
+            DUST_LOG_ERR("boot: CopyBlock read src=%u off=0x%x rc=%d",
+                         static_cast<unsigned>(src_id), static_cast<unsigned>(src_off + pos), rc);
+            ok = false;
+            break;
+        }
+        rc = flash_area_write(dst_fa, dst_off + pos, buf, chunk);
+        if (rc != 0) {
+            DUST_LOG_ERR("boot: CopyBlock write dst=%u off=0x%x rc=%d",
+                         static_cast<unsigned>(dst_id), static_cast<unsigned>(dst_off + pos), rc);
             ok = false;
         }
     }
@@ -366,31 +393,50 @@ bool FlashManager::SwapRxAndApp(topic::boot_state::PersistentRecord& record, Sta
     const uint32_t max_bytes = std::max(record.target_size, record.app_size);
     const uint32_t total_swap = AlignUpSector(max_bytes);
     if (total_swap == 0U || total_swap > app_slot_size_ || total_swap > rx_slot_size_) {
+        DUST_LOG_ERR("boot: swap invalid size total=0x%x target=0x%x app=0x%x",
+                     static_cast<unsigned>(total_swap), static_cast<unsigned>(record.target_size),
+                     static_cast<unsigned>(record.app_size));
         return false;
     }
+
+    DUST_LOG_INF("boot: swap begin off=0x%x total=0x%x target=0x%x old=0x%x",
+                 static_cast<unsigned>(record.swap_offset), static_cast<unsigned>(total_swap),
+                 static_cast<unsigned>(record.target_size), static_cast<unsigned>(record.old_size));
 
     while (record.swap_offset < total_swap) 
 	{
         const uint32_t block_len = std::min(scratch_size_, total_swap - record.swap_offset);
 
         // 1. 旧版正常区 -> scratch；2. 新版接收区 -> 正常区；3. scratch -> 接收区
-        if (!CopyBlock(kScratchArea, 0, kAppArea, record.swap_offset, block_len) 			   ||
-            !CopyBlock(kAppArea, record.swap_offset, kRxArea, record.swap_offset, block_len) ||
-            !CopyBlock(kRxArea, record.swap_offset, kScratchArea, 0, block_len)) {
+        if (!CopyBlock(kScratchArea, 0, kAppArea, record.swap_offset, block_len)) {
+            DUST_LOG_ERR("boot: swap step1 app->scratch failed off=0x%x", static_cast<unsigned>(record.swap_offset));
+            return false;
+        }
+        if (!CopyBlock(kAppArea, record.swap_offset, kRxArea, record.swap_offset, block_len)) {
+            DUST_LOG_ERR("boot: swap step2 rx->app failed off=0x%x", static_cast<unsigned>(record.swap_offset));
+            return false;
+        }
+        if (!CopyBlock(kRxArea, record.swap_offset, kScratchArea, 0, block_len)) {
+            DUST_LOG_ERR("boot: swap step3 scratch->rx failed off=0x%x", static_cast<unsigned>(record.swap_offset));
             return false;
         }
 
         record.swap_offset += block_len;
         if (!store.Save(record)) {
+            DUST_LOG_ERR("boot: swap save state failed off=0x%x", static_cast<unsigned>(record.swap_offset));
             return false;
         }
     }
 
     if (!VerifyAreaCrc(kAppArea, record.target_size, record.target_crc32)) {
+        DUST_LOG_ERR("boot: swap verify app crc failed size=0x%x expected=0x%08x",
+                     static_cast<unsigned>(record.target_size), static_cast<unsigned>(record.target_crc32));
         return false;
     }
 
     if (record.old_size > 0U && !VerifyAreaCrc(kRxArea, record.old_size, record.old_crc32)) {
+        DUST_LOG_ERR("boot: swap verify old rx crc failed size=0x%x expected=0x%08x",
+                     static_cast<unsigned>(record.old_size), static_cast<unsigned>(record.old_crc32));
         return false;
     }
 

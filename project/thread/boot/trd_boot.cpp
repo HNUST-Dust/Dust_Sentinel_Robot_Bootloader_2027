@@ -136,11 +136,6 @@ static bool PerformRollback()
  */
 static void HandleStartUpdate(const BootPdoOutputs& cmd)
 {
-    if (record_.state == BootState::FlashingApp || record_.state == BootState::Reverting) {
-        last_error_ = BootError::InvalidState;
-        return;
-    }
-
     if (!flash_mgr_.BeginRx(cmd.target_size)) {
         last_error_ = BootError::SizeInvalid;
         DUST_LOG_ERR("boot: invalid fw size=%u", static_cast<unsigned>(cmd.target_size));
@@ -161,9 +156,7 @@ static void HandleStartUpdate(const BootPdoOutputs& cmd)
     }
 
     last_error_ = BootError::None;
-    DUST_LOG_INF("boot: start update size=%u crc=0x%08x",
-                 static_cast<unsigned>(record_.target_size),
-                 static_cast<unsigned>(record_.target_crc32));
+    DUST_LOG_INF("boot: start update size=%u crc=0x%08x", static_cast<unsigned>(record_.target_size), static_cast<unsigned>(record_.target_crc32));
 }
 
 /**
@@ -224,6 +217,19 @@ static void HandleVerifyRx()
     DUST_LOG_INF("boot: rx verified ok");
 }
 
+static void ResetToIdle()
+{
+    record_.state       = BootState::Idle;
+    record_.rx_bytes    = 0;
+    record_.swap_offset = 0;
+    record_.app_valid   = 0;
+    record_.app_size    = 0;
+    record_.app_crc32   = 0;
+    record_.old_size    = 0;
+    record_.old_crc32   = 0;
+    (void)state_store_.Save(record_);
+}
+
 /**
  * @brief 处理 FlashApp：通过 scratch 交换将新版换入正常区（旧版保留在接收区），完成后进入 Trial 态
  */
@@ -235,8 +241,14 @@ static void HandleFlashApp()
     }
 
     if (record_.state == BootState::RxVerified) {
-        record_.old_size    = record_.app_size;
-        record_.old_crc32   = record_.app_crc32;
+        if (record_.app_valid != 0U && record_.app_size > 0U &&
+            flash_mgr_.VerifyApp(record_.app_size, record_.app_crc32)) {
+            record_.old_size  = record_.app_size;
+            record_.old_crc32 = record_.app_crc32;
+        } else {
+            record_.old_size  = 0;
+            record_.old_crc32 = 0;
+        }
         record_.swap_offset = 0;
         record_.state       = BootState::FlashingApp;
         record_.app_valid   = 0;
@@ -248,8 +260,12 @@ static void HandleFlashApp()
     }
 
     if (!flash_mgr_.SwapRxAndApp(record_, state_store_)) {
-        last_error_ = BootError::FlashError;
         DUST_LOG_ERR("boot: swap rx/app failed");
+        if (record_.old_size > 0U && PerformRollback()) {
+            return;
+        }
+        ResetToIdle();
+        last_error_ = BootError::FlashError;
         return;
     }
 
@@ -300,9 +316,7 @@ static void HandleJumpApp()
 
     last_error_   = BootError::None;
     jump_pending_ = true;
-    DUST_LOG_INF("boot: jumping to app @ 0x%08x (trial_wdt=%u)",
-                 static_cast<unsigned>(flash_mgr_.AppEntryAddress()),
-                 static_cast<unsigned>(jump_with_wdt_));
+    DUST_LOG_INF("boot: jumping to app @ 0x%08x (trial_wdt=%u)", static_cast<unsigned>(flash_mgr_.AppEntryAddress()), static_cast<unsigned>(jump_with_wdt_));
 }
 
 /**
@@ -414,18 +428,29 @@ bool thread_init()
         record_.app_valid = app_not_empty ? 1U : 0U;
     }
 
-    if (record_.state == BootState::Trial || record_.state == BootState::Reverting) {
+	if (record_.state == BootState::Trial || record_.state == BootState::Reverting) 
+	{
         DUST_LOG_WRN("boot: trial app did not confirm before reset, reverting...");
-        (void)PerformRollback();
-    } else if (record_.state == BootState::Receiving) {
+        if (!PerformRollback()) {
+            ResetToIdle();
+        }
+    }
+	else if (record_.state == BootState::Receiving) 
+	{
         interrupted_ |= 0x01U;
-        DUST_LOG_WRN("boot: previous RX interrupted (rx_bytes=%u/%u)",
-                     static_cast<unsigned>(record_.rx_bytes),
-                     static_cast<unsigned>(record_.target_size));
-    } else if (record_.state == BootState::FlashingApp) {
+        DUST_LOG_WRN("boot: previous RX interrupted (rx_bytes=%u/%u)", static_cast<unsigned>(record_.rx_bytes), static_cast<unsigned>(record_.target_size));
+    } 
+	else if (record_.state == BootState::FlashingApp) 
+	{
         interrupted_ |= 0x02U;
         record_.app_valid = 0U;
-        DUST_LOG_ERR("boot: previous swap interrupted! resume FlashApp or rollback");
+        DUST_LOG_ERR("boot: previous swap interrupted! trying rollback...");
+		
+        if (record_.old_size == 0U || !PerformRollback()) 
+		{
+            DUST_LOG_ERR("boot: auto rollback failed, reset to Idle for StartUpdate");
+            ResetToIdle();
+        }
     }
 
     if (record_.app_valid != 0U && !app_not_empty) {
