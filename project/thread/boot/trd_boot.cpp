@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file trd_boot.cpp
  * @author qingyu
  * @brief Bootloader 主线程 — 持久化状态机、EtherCAT 固件接收、scratch 交换、看门狗试运行与自动回退
@@ -12,6 +12,13 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/kernel.h>
+
+extern "C" {
+
+#include "hpm_soc.h"
+#include "hpm_ppor_drv.h"
+
+}
 
 #include "Init_entry.hpp"
 #include "boot_flash.hpp"
@@ -30,23 +37,61 @@ using namespace topic::boot_state;
 using BootSlave = ::ecat::EthercatSlave<BootPdoOutputs, BootPdoInputs>;
 
 static constexpr uint32_t kTrialWatchdogMs = 5000;
+static constexpr uint32_t kAutoBootWaitMs  = 3000;
 
-static Thread<4096>                  thread_        {};
-static BootSlave                     slave_         {};
-static k_timer                       tick_timer_    {};
-static k_sem                         tick_sem_      {};
+struct BootRuntime
+{
+    BootError last_error          = BootError::None;
+    uint8_t   interrupted         = 0;      // bit0 = 接收被打断, bit1 = 写入被打断, bit2 = 试运行卡死已回退, bit3 = 调试固件看门狗卡死
+    uint32_t  last_cmd_seq        = 0;
+    uint32_t  feedback_seq        = 0;
+    uint64_t  pending_timestamp   = 0;
+    uint32_t  boot_start_ms       = 0;
+    bool      host_seen_op        = false;
+    bool      auto_boot_attempted = false;
+    bool      jump_pending        = false;
+    bool      jump_with_wdt       = false;
+};
 
-static ::boot::flash::StateStore     state_store_   {};
-static ::boot::flash::FlashManager   flash_mgr_     {};
+static Thread<4096> thread_     {};
+static BootSlave    slave_      {};
+static k_timer      tick_timer_ {};
+static k_sem        tick_sem_   {};
 
-static PersistentRecord              record_        {};
-static BootPdoInputs                 inputs_        {};
-static BootError                     last_error_    = BootError::None;
-static uint8_t                       interrupted_   = 0;       // bit0=接收被打断, bit1=写入被打断, bit2=试运行卡死已回退
-static uint32_t                      last_cmd_seq_  = 0;
-static uint32_t                      feedback_seq_  = 0;
-static bool                          jump_pending_  = false;
-static bool                          jump_with_wdt_ = false;
+static ::boot::flash::StateStore     state_store_ {};
+static ::boot::flash::FlashManager   flash_mgr_   {};
+
+static PersistentRecord  record_ {};
+static BootPdoInputs     inputs_ {};
+static BootRuntime       rt_     {};
+
+/**
+ * @brief 检查目标固件 CRC32 是否已命中 OTA 失败黑名单
+ * @param crc32 目标固件整包 CRC32
+ * @return true=已拉黑
+ */
+static bool IsBlacklisted(uint32_t crc32)
+{
+    if (crc32 == 0U) {
+        return false;
+    }
+    return record_.blacklist_crc32[0] == crc32 || record_.blacklist_crc32[1] == crc32;
+}
+
+/**
+ * @brief 将 OTA 试运行失败的固件 CRC32 写入 2 槽 FIFO 黑名单
+ * @param crc32 失败固件整包 CRC32
+ */
+static void AddToBlacklist(uint32_t crc32)
+{
+    if (crc32 == 0U || IsBlacklisted(crc32)) {
+        return;
+    }
+    const uint8_t idx = record_.blacklist_next % 2U;
+    record_.blacklist_crc32[idx] = crc32;
+    record_.blacklist_next       = static_cast<uint8_t>((idx + 1U) % 2U);
+    DUST_LOG_WRN("boot: blacklist[%u] <- crc=0x%08x", static_cast<unsigned>(idx), static_cast<unsigned>(crc32));
+}
 
 /**
  * @brief 刷新 Bootloader TxPDO 输入快照（供中断上下文映射读取）
@@ -54,17 +99,19 @@ static bool                          jump_with_wdt_ = false;
 static void RefreshInputsSnapshot()
 {
     BootPdoInputs snap {};
-    snap.magic        = kBootTxMagic;
-    snap.feedback_seq = ++feedback_seq_;
-    snap.node_mode    = NodeMode::Bootloader;
-    snap.boot_state   = record_.state;
-    snap.last_error   = last_error_;
-    snap.app_valid    = record_.app_valid;
-    snap.ack_cmd_seq  = last_cmd_seq_;
-    snap.rx_bytes     = record_.rx_bytes;
-    snap.target_size  = record_.target_size;
-    snap.target_crc32 = record_.target_crc32;
-    snap.interrupted  = interrupted_;
+    snap.magic         = kBootTxMagic;
+    snap.feedback_seq  = ++rt_.feedback_seq;
+    snap.node_mode     = NodeMode::Bootloader;
+    snap.boot_state    = record_.state;
+    snap.last_error    = rt_.last_error;
+    snap.app_valid     = record_.app_valid;
+    snap.ack_cmd_seq   = rt_.last_cmd_seq;
+    snap.rx_bytes      = record_.rx_bytes;
+    snap.target_size   = record_.target_size;
+    snap.target_crc32  = record_.target_crc32;
+    snap.interrupted   = rt_.interrupted;
+    snap.flash_source  = record_.flash_source;
+    snap.ota_timestamp = record_.ota_timestamp;
 
     const unsigned int key = irq_lock();
     inputs_ = snap;
@@ -97,8 +144,9 @@ static void OnTick(k_timer* timer)
 static bool PerformRollback()
 {
     if (record_.old_size == 0U) {
-        last_error_       = BootError::RevertFailed;
+        rt_.last_error    = BootError::RevertFailed;
         record_.app_valid = 0;
+        DUST_LOG_ERR("boot: rollback denied, no valid old firmware");
         return false;
     }
 
@@ -107,26 +155,27 @@ static bool PerformRollback()
     (void)state_store_.Save(record_);
 
     if (!flash_mgr_.RevertAppFromRx(record_.old_size, record_.old_crc32)) {
-        last_error_ = BootError::RevertFailed;
+        rt_.last_error = BootError::RevertFailed;
         DUST_LOG_ERR("boot: rollback failed!");
         return false;
     }
 
-    record_.app_size  = record_.old_size;
-    record_.app_crc32 = record_.old_crc32;
-    record_.app_valid = 1;
-    record_.state     = BootState::RolledBack;
-    interrupted_     |= 0x04U;
+    record_.app_size     = record_.old_size;
+    record_.app_crc32    = record_.old_crc32;
+    record_.app_valid    = 1;
+    record_.flash_source = FlashSource::Ota;
+    record_.state        = BootState::RolledBack;
+    rt_.interrupted     |= 0x04U;
 
     if (!state_store_.Save(record_)) {
-        last_error_ = BootError::FlashError;
+        rt_.last_error = BootError::FlashError;
+        DUST_LOG_ERR("boot: save state RolledBack failed");
         return false;
     }
 
-    last_error_ = BootError::None;
-    DUST_LOG_WRN("boot: rolled back to previous app (size=%u crc=0x%08x)",
-                 static_cast<unsigned>(record_.app_size),
-                 static_cast<unsigned>(record_.app_crc32));
+    rt_.last_error = BootError::None;
+    DUST_LOG_WRN("boot: rolled back to previous app (size=%u crc=0x%08x)", static_cast<unsigned>(record_.app_size), static_cast<unsigned>(record_.app_crc32));
+
     return true;
 }
 
@@ -136,26 +185,37 @@ static bool PerformRollback()
  */
 static void HandleStartUpdate(const BootPdoOutputs& cmd)
 {
+    if (IsBlacklisted(cmd.target_crc32)) {
+        rt_.last_error = BootError::Blacklisted;
+        DUST_LOG_ERR("boot: fw crc=0x%08x is blacklisted, update denied", static_cast<unsigned>(cmd.target_crc32));
+        return;
+    }
+    if (record_.state == BootState::Trial) {
+        rt_.last_error = BootError::NoBackupSlot;
+        DUST_LOG_ERR("boot: trial app unconfirmed, update denied to protect backup slot");
+        return;
+    }
     if (!flash_mgr_.BeginRx(cmd.target_size)) {
-        last_error_ = BootError::SizeInvalid;
+        rt_.last_error = BootError::SizeInvalid;
         DUST_LOG_ERR("boot: invalid fw size=%u", static_cast<unsigned>(cmd.target_size));
         return;
     }
 
-    record_.state        = BootState::Receiving;
-    record_.target_size  = cmd.target_size;
-    record_.target_crc32 = cmd.target_crc32;
-    record_.rx_bytes     = 0;
-    record_.swap_offset  = 0;
-    interrupted_         = 0;
+    rt_.pending_timestamp = cmd.ota_timestamp;
+    record_.state         = BootState::Receiving;
+    record_.target_size   = cmd.target_size;
+    record_.target_crc32  = cmd.target_crc32;
+    record_.rx_bytes      = 0;
+    record_.swap_offset   = 0;
+    rt_.interrupted       = 0;
 
     if (!state_store_.Save(record_)) {
-        last_error_ = BootError::FlashError;
+        rt_.last_error = BootError::FlashError;
         DUST_LOG_ERR("boot: save state Receiving failed");
         return;
     }
 
-    last_error_ = BootError::None;
+    rt_.last_error = BootError::None;
     DUST_LOG_INF("boot: start update size=%u crc=0x%08x", static_cast<unsigned>(record_.target_size), static_cast<unsigned>(record_.target_crc32));
 }
 
@@ -166,25 +226,29 @@ static void HandleStartUpdate(const BootPdoOutputs& cmd)
 static void HandleWriteChunk(const BootPdoOutputs& cmd)
 {
     if (record_.state != BootState::Receiving) {
-        last_error_ = BootError::InvalidState;
+        rt_.last_error = BootError::InvalidState;
+        DUST_LOG_ERR("boot: write chunk invalid state=%u", static_cast<unsigned>(record_.state));
         return;
     }
     if (cmd.len == 0U || cmd.len > kChunkMaxData) {
-        last_error_ = BootError::SizeInvalid;
+        rt_.last_error = BootError::SizeInvalid;
+        DUST_LOG_ERR("boot: write chunk invalid len=%u", static_cast<unsigned>(cmd.len));
         return;
     }
     if (cmd.offset != record_.rx_bytes || (cmd.offset + cmd.len) > record_.target_size) {
-        last_error_ = BootError::OffsetMismatch;
+        rt_.last_error = BootError::OffsetMismatch;
+        DUST_LOG_ERR("boot: write chunk offset mismatch off=%u expected=%u", static_cast<unsigned>(cmd.offset), static_cast<unsigned>(record_.rx_bytes));
         return;
     }
 
     if (!flash_mgr_.WriteRxChunk(cmd.offset, cmd.payload, cmd.len)) {
-        last_error_ = BootError::FlashError;
+        rt_.last_error = BootError::FlashError;
+        DUST_LOG_ERR("boot: write chunk flash fail off=%u len=%u", static_cast<unsigned>(cmd.offset), static_cast<unsigned>(cmd.len));
         return;
     }
 
     record_.rx_bytes += cmd.len;
-    last_error_ = BootError::None;
+    rt_.last_error    = BootError::None;
 }
 
 /**
@@ -193,30 +257,36 @@ static void HandleWriteChunk(const BootPdoOutputs& cmd)
 static void HandleVerifyRx()
 {
     if (record_.state != BootState::Receiving) {
-        last_error_ = BootError::InvalidState;
+        rt_.last_error = BootError::InvalidState;
+        DUST_LOG_ERR("boot: verify rx invalid state=%u", static_cast<unsigned>(record_.state));
         return;
     }
     if (record_.rx_bytes != record_.target_size) {
-        last_error_ = BootError::SizeInvalid;
+        rt_.last_error = BootError::SizeInvalid;
+        DUST_LOG_ERR("boot: verify rx incomplete rx=%u/%u", static_cast<unsigned>(record_.rx_bytes), static_cast<unsigned>(record_.target_size));
         return;
     }
 
     if (!flash_mgr_.VerifyRx(record_.target_size, record_.target_crc32)) {
-        last_error_ = BootError::CrcMismatch;
+        rt_.last_error = BootError::CrcMismatch;
         DUST_LOG_ERR("boot: rx crc mismatch");
         return;
     }
 
     record_.state = BootState::RxVerified;
     if (!state_store_.Save(record_)) {
-        last_error_ = BootError::FlashError;
+        rt_.last_error = BootError::FlashError;
+        DUST_LOG_ERR("boot: save state RxVerified failed");
         return;
     }
 
-    last_error_ = BootError::None;
+    rt_.last_error = BootError::None;
     DUST_LOG_INF("boot: rx verified ok");
 }
 
+/**
+ * @brief 异常兜底：复位状态为 Idle 并清空正常区与接收区元数据（保留黑名单）
+ */
 static void ResetToIdle()
 {
     record_.state       = BootState::Idle;
@@ -228,6 +298,7 @@ static void ResetToIdle()
     record_.old_size    = 0;
     record_.old_crc32   = 0;
     (void)state_store_.Save(record_);
+    DUST_LOG_WRN("boot: reset state to Idle");
 }
 
 /**
@@ -236,11 +307,13 @@ static void ResetToIdle()
 static void HandleFlashApp()
 {
     if (record_.state != BootState::RxVerified && record_.state != BootState::FlashingApp) {
-        last_error_ = BootError::InvalidState;
+        rt_.last_error = BootError::InvalidState;
+        DUST_LOG_ERR("boot: flash app invalid state=%u", static_cast<unsigned>(record_.state));
         return;
     }
 
-    if (record_.state == BootState::RxVerified) {
+    if (record_.state == BootState::RxVerified) 
+	{
         if (record_.app_valid != 0U && record_.app_size > 0U &&
             flash_mgr_.VerifyApp(record_.app_size, record_.app_crc32)) {
             record_.old_size  = record_.app_size;
@@ -254,7 +327,8 @@ static void HandleFlashApp()
         record_.app_valid   = 0;
 
         if (!state_store_.Save(record_)) {
-            last_error_ = BootError::FlashError;
+            rt_.last_error = BootError::FlashError;
+            DUST_LOG_ERR("boot: save state FlashingApp failed");
             return;
         }
     }
@@ -265,65 +339,78 @@ static void HandleFlashApp()
             return;
         }
         ResetToIdle();
-        last_error_ = BootError::FlashError;
+        rt_.last_error = BootError::FlashError;
         return;
     }
 
-    record_.app_size  = record_.target_size;
-    record_.app_crc32 = record_.target_crc32;
-    record_.app_valid = 1;
-    record_.state     = BootState::Trial;
-    interrupted_      = 0;
+    record_.app_size     = record_.target_size;
+    record_.app_crc32    = record_.target_crc32;
+    record_.app_valid    = 1;
+    record_.flash_source = FlashSource::Ota;
+	
+    if (rt_.pending_timestamp != 0U) {
+        record_.ota_timestamp = rt_.pending_timestamp;
+    }
+    record_.state        = BootState::Trial;
+    rt_.interrupted      = 0;
 
     if (!state_store_.Save(record_)) {
-        last_error_ = BootError::FlashError;
+        rt_.last_error = BootError::FlashError;
+        DUST_LOG_ERR("boot: save state Trial failed");
         return;
     }
 
-    last_error_ = BootError::None;
+    rt_.last_error = BootError::None;
     DUST_LOG_INF("boot: swap done, ready for trial jump");
 }
 
 /**
- * @brief 处理 JumpApp：校验正常区合法性后标记待跳转（Trial 态自动开启硬件看门狗）
+ * @brief 处理 JumpApp：校验正常区合法性后标记待跳转（Trial 与 Manual 态开启硬件看门狗）
  */
 static void HandleJumpApp()
 {
-    if (record_.state == BootState::FlashingApp ||
-        record_.state == BootState::Reverting ||
-        record_.app_valid == 0U ||
-        !flash_mgr_.IsAppSlotNotEmpty()) {
-        last_error_ = BootError::NoValidApp;
-        DUST_LOG_WRN("boot: jump denied (state=%u app_valid=%u)", static_cast<unsigned>(record_.state), static_cast<unsigned>(record_.app_valid));
+    if (record_.state == BootState::FlashingApp || record_.state == BootState::Reverting || record_.app_valid == 0U || !flash_mgr_.IsAppSlotNotEmpty()) 
+	{
+        rt_.last_error = BootError::NoValidApp;
+        DUST_LOG_ERR("boot: no valid app (state=%u app_valid=%u)", static_cast<unsigned>(record_.state), static_cast<unsigned>(record_.app_valid));
         return;
     }
 
-    if (record_.app_size > 0U && !flash_mgr_.VerifyApp(record_.app_size, record_.app_crc32)) {
-        if (record_.state == BootState::Trial) 
-		{
-            last_error_       = BootError::CrcMismatch;
+    if (record_.flash_source != FlashSource::Manual && IsBlacklisted(record_.app_crc32)) 
+	{
+        rt_.last_error = BootError::Blacklisted;
+        DUST_LOG_ERR("boot: app crc=0x%08x is blacklisted, jump denied", static_cast<unsigned>(record_.app_crc32));
+        return;
+    }
+
+    if (record_.app_size > 0U && !flash_mgr_.VerifyApp(record_.app_size, record_.app_crc32)) 
+	{
+        if (record_.state == BootState::Trial) {
+            rt_.last_error    = BootError::CrcMismatch;
             record_.app_valid = 0;
             DUST_LOG_ERR("boot: trial app crc check failed, jump denied");
             return;
         }
-        DUST_LOG_WRN("boot: app crc mismatch (manual flash?), clearing stale crc metadata");
-        record_.app_size  = 0;
-        record_.app_crc32 = 0;
+        DUST_LOG_WRN("boot: app crc mismatch (manual flash), marking Manual and preserving ota_timestamp");
+        record_.flash_source = FlashSource::Manual;
+        record_.app_size     = 0;
+        record_.app_crc32    = 0;
         (void)state_store_.Save(record_);
     }
 
-    jump_with_wdt_ = (record_.state == BootState::Trial);
+    rt_.jump_with_wdt = (record_.state == BootState::Trial || record_.flash_source == FlashSource::Manual);
 
-    if (!jump_with_wdt_ && record_.state != BootState::Idle) {
+    if (!rt_.jump_with_wdt && record_.state != BootState::Idle) 
+	{
         record_.state    = BootState::Idle;
         record_.rx_bytes = 0;
-        interrupted_     = 0;
+        rt_.interrupted  = 0;
         (void)state_store_.Save(record_);
     }
 
-    last_error_   = BootError::None;
-    jump_pending_ = true;
-    DUST_LOG_INF("boot: jumping to app @ 0x%08x (trial_wdt=%u)", static_cast<unsigned>(flash_mgr_.AppEntryAddress()), static_cast<unsigned>(jump_with_wdt_));
+    rt_.last_error   = BootError::None;
+    rt_.jump_pending = true;
+    DUST_LOG_INF("boot: jumping to app @ 0x%08x (trial_wdt=%u)", static_cast<unsigned>(flash_mgr_.AppEntryAddress()), static_cast<unsigned>(rt_.jump_with_wdt));
 }
 
 /**
@@ -331,22 +418,25 @@ static void HandleJumpApp()
  */
 static void HandleAbort()
 {
-    if (record_.app_valid == 0U ||
-        record_.state == BootState::FlashingApp ||
-        record_.state == BootState::Reverting) {
-        last_error_ = BootError::InvalidState;
+    if (record_.app_valid == 0U || record_.state == BootState::FlashingApp || record_.state == BootState::Reverting) 
+	{ 	
+		rt_.last_error = BootError::InvalidState;
+        DUST_LOG_ERR("boot: abort invalid state=%u app_valid=%u", static_cast<unsigned>(record_.state), static_cast<unsigned>(record_.app_valid));
         return;
     }
 
     record_.state    = BootState::Idle;
     record_.rx_bytes = 0;
-    interrupted_     = 0;
+    rt_.interrupted  = 0;
+
     if (!state_store_.Save(record_)) {
-        last_error_ = BootError::FlashError;
+        rt_.last_error = BootError::FlashError;
+        DUST_LOG_ERR("boot: save state Abort->Idle failed");
         return;
     }
 
-    last_error_ = BootError::None;
+    rt_.last_error = BootError::None;
+    DUST_LOG_INF("boot: update aborted, back to Idle");
 }
 
 /**
@@ -355,11 +445,11 @@ static void HandleAbort()
  */
 static void ProcessCommand(const BootPdoOutputs& cmd)
 {
-    if (cmd.magic != kBootRxMagic || cmd.cmd_seq == 0U || cmd.cmd_seq == last_cmd_seq_) {
+    if (cmd.magic != kBootRxMagic || cmd.cmd_seq == 0U || cmd.cmd_seq == rt_.last_cmd_seq) {
         return;
     }
 
-    last_cmd_seq_ = cmd.cmd_seq;
+    rt_.last_cmd_seq = cmd.cmd_seq;
 
     switch (cmd.cmd) {
         case BootCmd::JumpApp:     HandleJumpApp();         break;
@@ -392,22 +482,48 @@ static TaskResult Task(void* context)
     const bool link_up = slave_.IsLinkUp(0);
     irq_unlock(key);
 
-    if (link_up && slave_.State() == AlState::Op) {
+	if (link_up && slave_.State() == AlState::Op) 
+	{
+        if (!rt_.host_seen_op) {
+            rt_.host_seen_op = true;
+            DUST_LOG_INF("boot: ecat host connected (OP)");
+        }
         ProcessCommand(outputs);
+    } 
+	else if (!rt_.host_seen_op && !rt_.auto_boot_attempted && !rt_.jump_pending) 
+	{
+        if ((k_uptime_get_32() - rt_.boot_start_ms) >= kAutoBootWaitMs) 
+		{
+            rt_.auto_boot_attempted = true;
+            const bool manual_halted = (rt_.interrupted & 0x08U) != 0U;
+
+			if (!manual_halted && record_.state != BootState::Receiving && record_.state != BootState::FlashingApp && record_.app_valid != 0U) 
+			{
+                DUST_LOG_INF("boot: no ecat host within %u ms, auto-jumping to app", static_cast<unsigned>(kAutoBootWaitMs));
+                HandleJumpApp();
+            } 
+			else 
+			{
+                DUST_LOG_WRN("boot: auto-jump skipped (state=%u app_valid=%u interrupted=0x%x)", static_cast<unsigned>(record_.state), static_cast<unsigned>(record_.app_valid), static_cast<unsigned>(rt_.interrupted));
+            }
+        }
     }
 
-    if (jump_pending_) {
+    if (rt_.jump_pending) 
+	{
         k_timer_stop(&tick_timer_);
         k_msleep(20);
 
         // 复位 PHY 强制断开以太网链路，让上位机立即检测到断线并在 APP 启动后重新枚举
         static const struct gpio_dt_spec phy_rst = GPIO_DT_SPEC_GET(DT_ALIAS(ethercat0), phy_reset_gpios);
+
         if (gpio_is_ready_dt(&phy_rst)) {
             (void)gpio_pin_configure_dt(&phy_rst, GPIO_OUTPUT_ACTIVE);
         }
+
         k_msleep(5);
 
-        ::boot::jump::JumpToApp(flash_mgr_.AppEntryAddress(), jump_with_wdt_, kTrialWatchdogMs);
+        ::boot::jump::JumpToApp(flash_mgr_.AppEntryAddress(), rt_.jump_with_wdt, kTrialWatchdogMs);
     }
 
     if (k_sem_count_get(&tick_sem_) > 0) {
@@ -428,29 +544,58 @@ bool thread_init()
         return false;
     }
 
+    const bool wdt_reset = (ppor_reset_get_flags(HPM_PPOR) & ppor_reset_wdog0) != 0U;
+    ppor_reset_clear_flags(HPM_PPOR, ppor_reset_wdog0);
+
     const bool has_state     = state_store_.Load(record_);
     const bool app_not_empty = flash_mgr_.IsAppSlotNotEmpty();
 
-    if (!has_state) {
-        record_.app_valid = app_not_empty ? 1U : 0U;
+    if (!has_state) 
+	{
+        record_.magic        = kStateMagic;
+        record_.app_valid    = app_not_empty ? 1U : 0U;
+        record_.flash_source = FlashSource::Unknown;
+
+        if (!app_not_empty) {
+            rt_.last_error = BootError::NoValidApp;
+            DUST_LOG_ERR("boot: no state and slot0 empty, waiting for update");
+        }
     }
 
 	if (record_.state == BootState::Trial || record_.state == BootState::Reverting) 
 	{
-        DUST_LOG_WRN("boot: trial app did not confirm before reset, reverting...");
-        if (!PerformRollback()) {
-            ResetToIdle();
+		if (record_.flash_source == FlashSource::Manual) 
+		{
+            rt_.interrupted |= 0x08U;
+            DUST_LOG_WRN("boot: manual fw watchdog/reset in Trial, staying in bootloader");
+        } 
+		else 
+		{
+            const uint32_t bad_crc = (record_.app_crc32 != 0U) ? record_.app_crc32 : record_.target_crc32;
+            AddToBlacklist(bad_crc);
+            DUST_LOG_WRN("boot: trial app failed (crc=0x%08x blacklisted), reverting...", static_cast<unsigned>(bad_crc));
+
+            if (!PerformRollback()) {
+                ResetToIdle();
+                rt_.last_error = BootError::NoValidApp;
+                DUST_LOG_ERR("boot: rollback failed, no valid app");
+            }
         }
     }
+	else if (record_.flash_source == FlashSource::Manual && wdt_reset)
+	{
+        rt_.interrupted |= 0x08U;
+        DUST_LOG_WRN("boot: manual fw watchdog reset, staying in bootloader (no rollback, no blacklist)");
+	}
 	else if (record_.state == BootState::Receiving) 
 	{
-        interrupted_ |= 0x01U;
+        rt_.interrupted |= 0x01U;
         DUST_LOG_WRN("boot: previous RX interrupted (rx_bytes=%u/%u)", static_cast<unsigned>(record_.rx_bytes), static_cast<unsigned>(record_.target_size));
     } 
 	else if (record_.state == BootState::FlashingApp) 
 	{
-        interrupted_ |= 0x02U;
-        record_.app_valid = 0U;
+        rt_.interrupted   |= 0x02U;
+        record_.app_valid  = 0U;
         DUST_LOG_ERR("boot: previous swap interrupted! trying rollback...");
 		
         if (record_.old_size == 0U || !PerformRollback()) 
@@ -475,11 +620,9 @@ bool thread_init()
         return false;
     }
 
-    DUST_LOG_INF("boot: ready state=%u app_valid=%u interrupted=0x%x",
-                 static_cast<unsigned>(record_.state),
-                 static_cast<unsigned>(record_.app_valid),
-                 static_cast<unsigned>(interrupted_));
-    return true;
+    DUST_LOG_INF("boot: ready state=%u app_valid=%u interrupted=0x%x", static_cast<unsigned>(record_.state), static_cast<unsigned>(record_.app_valid), static_cast<unsigned>(rt_.interrupted));
+    
+	return true;
 }
 
 /**
@@ -488,6 +631,7 @@ bool thread_init()
  */
 bool thread_start()
 {
+    rt_.boot_start_ms = k_uptime_get_32();
     k_sem_init(&tick_sem_, 0, 1);
     k_timer_init(&tick_timer_, OnTick, nullptr);
     k_timer_start(&tick_timer_, K_MSEC(1), K_MSEC(1));
